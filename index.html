@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MODNet Virtual Camera Output</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111;
+      --panel: rgba(16, 18, 22, 0.92);
+      --border: #333;
+      --text: #ddd;
+      --status: #9ad;
+    }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px system-ui, sans-serif;
+    }
+
+    body.capture-mode,
+    body.capture-mode .wrap {
+      overflow: hidden;
+    }
+
+    .wrap {
+      display: grid;
+      gap: 12px;
+      padding: 12px;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+
+    body.capture-mode .wrap {
+      max-width: none;
+      min-height: 100vh;
+      padding: 0;
+      gap: 0;
+    }
+
+    .row {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+      padding: 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    canvas, video {
+      width: 100%;
+      max-width: 1280px;
+      height: auto;
+      background: #000;
+      border: 1px solid var(--border);
+    }
+
+    body.capture-mode canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: none;
+      border: 0;
+      background: rgb(0, 255, 0);
+    }
+
+    .hidden {
+      display: none;
+    }
+
+    .ui-hidden {
+      display: none !important;
+    }
+
+    label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    input[type="range"] {
+      width: 220px;
+    }
+
+    .status {
+      white-space: pre-wrap;
+      color: var(--status);
+      padding: 0 12px;
+    }
+
+    body.capture-mode .status {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      z-index: 2;
+      max-width: min(420px, calc(100vw - 32px));
+      padding: 10px 12px;
+      background: rgba(0, 0, 0, 0.52);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 10px;
+      backdrop-filter: blur(8px);
+    }
+
+    body.capture-mode .status.ui-hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row" id="controls">
+      <button id="startBtn">Start camera</button>
+      <label>
+        Camera
+        <select id="cameraSelect">
+          <option value="">Default camera</option>
+        </select>
+      </label>
+      <button id="refreshCamerasBtn" type="button">Refresh cameras</button>
+      <label>
+        Threshold
+        <input id="threshold" type="range" min="0" max="1" step="0.01" value="0.5" />
+        <span id="thresholdValue">0.50</span>
+      </label>
+      <label>
+        Feather
+        <input id="feather" type="range" min="0" max="0.3" step="0.01" value="0.08" />
+        <span id="featherValue">0.08</span>
+      </label>
+      <label>
+        <input id="mirror" type="checkbox" />
+        Mirror preview
+      </label>
+      <label>
+        <input id="showMask" type="checkbox" />
+        Show mask
+      </label>
+    </div>
+
+    <div class="status" id="status">Idle.</div>
+
+    <video id="video" class="hidden" autoplay playsinline muted></video>
+    <canvas id="out" width="1280" height="720"></canvas>
+    <canvas id="work" class="hidden" width="512" height="512"></canvas>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.js"></script>
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const MODEL_PATH = params.get("model") || "./modnet.onnx";
+    const MODEL_W = 512;
+    const MODEL_H = 512;
+    const BG_GREEN = [0, 255, 0];
+    const config = {
+      autostart: params.get("autostart") === "1",
+      captureMode: params.get("capture") === "1",
+      showControls: params.get("controls") !== "0",
+      showStatus: params.get("status") !== "0",
+      mirror: params.get("mirror") === "1",
+      showMask: params.get("mask") === "1",
+      preferredEP: params.get("ep") || "auto"
+    };
+
+    const video = document.getElementById("video");
+    const out = document.getElementById("out");
+    const work = document.getElementById("work");
+    const outCtx = out.getContext("2d", { willReadFrequently: true });
+    const workCtx = work.getContext("2d", { willReadFrequently: true });
+    const statusEl = document.getElementById("status");
+    const controlsEl = document.getElementById("controls");
+
+    const startBtn = document.getElementById("startBtn");
+    const thresholdEl = document.getElementById("threshold");
+    const thresholdValueEl = document.getElementById("thresholdValue");
+    const featherEl = document.getElementById("feather");
+    const featherValueEl = document.getElementById("featherValue");
+    const cameraSelectEl = document.getElementById("cameraSelect");
+    const refreshCamerasBtn = document.getElementById("refreshCamerasBtn");
+    const mirrorEl = document.getElementById("mirror");
+    const showMaskEl = document.getElementById("showMask");
+    let nativeBridge = null;
+
+    if (config.captureMode) {
+      document.body.classList.add("capture-mode");
+    }
+    if (!config.showControls) {
+      controlsEl.classList.add("ui-hidden");
+    }
+    if (!config.showStatus) {
+      statusEl.classList.add("ui-hidden");
+    }
+    mirrorEl.checked = config.mirror;
+    showMaskEl.checked = config.showMask;
+    thresholdValueEl.textContent = Number(thresholdEl.value).toFixed(2);
+    featherValueEl.textContent = Number(featherEl.value).toFixed(2);
+
+    thresholdEl.addEventListener("input", () => {
+      thresholdValueEl.textContent = Number(thresholdEl.value).toFixed(2);
+    });
+    featherEl.addEventListener("input", () => {
+      featherValueEl.textContent = Number(featherEl.value).toFixed(2);
+    });
+
+    let session = null;
+    let running = false;
+    let lastInferTs = 0;
+    let lastMask = null;
+    let currentStream = null;
+    let fpsCounter = { lastTs: performance.now(), frames: 0, fps: 0 };
+    let activeExecutionProvider = "unknown";
+    const perfStats = {
+      inferMs: 0,
+      drawMs: 0,
+      loopMs: 0,
+      samples: 0,
+      lastLogTs: performance.now()
+    };
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+      if (nativeBridge && typeof nativeBridge.reportStatus === "function") {
+        nativeBridge.reportStatus(msg);
+      }
+    }
+
+    function reportPerf(message) {
+      if (nativeBridge && typeof nativeBridge.reportPerf === "function") {
+        nativeBridge.reportPerf(message);
+      } else {
+        console.log(message);
+      }
+    }
+
+    function resizeOutput() {
+      if (!config.captureMode) return;
+      out.width = video.videoWidth || 1280;
+      out.height = video.videoHeight || 720;
+    }
+
+    async function initSession() {
+      setStatus("Loading MODNet...");
+      const graphOptimizationLevel = "all";
+
+      if (config.preferredEP === "wasm") {
+        session = await ort.InferenceSession.create(MODEL_PATH, {
+          executionProviders: ["wasm"],
+          graphOptimizationLevel
+        });
+        activeExecutionProvider = "wasm";
+        setStatus(`Model loaded. EP: ${activeExecutionProvider}. Waiting for camera.`);
+        return;
+      }
+
+      try {
+        session = await ort.InferenceSession.create(MODEL_PATH, {
+          executionProviders: ["webgpu"],
+          graphOptimizationLevel
+        });
+        activeExecutionProvider = "webgpu";
+      } catch (webgpuError) {
+        console.warn("WebGPU init failed, falling back to WASM.", webgpuError);
+        session = await ort.InferenceSession.create(MODEL_PATH, {
+          executionProviders: ["wasm"],
+          graphOptimizationLevel
+        });
+        activeExecutionProvider = "wasm";
+      }
+
+      setStatus(`Model loaded. EP: ${activeExecutionProvider}. Waiting for camera.`);
+    }
+
+    async function refreshCameraList() {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cameras = devices.filter((device) => device.kind === "videoinput");
+      const previousValue = cameraSelectEl.value;
+
+      cameraSelectEl.innerHTML = "";
+      cameraSelectEl.append(new Option("Default camera", ""));
+
+      cameras.forEach((camera, index) => {
+        const label = camera.label || `Camera ${index + 1}`;
+        cameraSelectEl.append(new Option(label, camera.deviceId));
+      });
+
+      if (cameras.some((camera) => camera.deviceId === previousValue)) {
+        cameraSelectEl.value = previousValue;
+      }
+
+      if (nativeBridge && typeof nativeBridge.reportCameraList === "function") {
+        nativeBridge.reportCameraList(
+          JSON.stringify(cameras.map((camera, index) => ({
+            deviceId: camera.deviceId,
+            label: camera.label || `Camera ${index + 1}`
+          }))),
+          cameraSelectEl.value
+        );
+      }
+    }
+
+    function stopCurrentStream() {
+      if (!currentStream) return;
+      currentStream.getTracks().forEach((track) => track.stop());
+      currentStream = null;
+    }
+
+    async function initCamera() {
+      stopCurrentStream();
+
+      const selectedDeviceId = cameraSelectEl.value;
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          ...(selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : {}),
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 30, max: 60 }
+        },
+        audio: false
+      });
+      currentStream = stream;
+      video.srcObject = stream;
+      await video.play();
+      await refreshCameraList();
+
+      out.width = video.videoWidth || 1280;
+      out.height = video.videoHeight || 720;
+      resizeOutput();
+
+      const activeTrack = stream.getVideoTracks()[0];
+      const activeLabel = activeTrack ? activeTrack.label : "Unknown camera";
+      setStatus(`Camera ready: ${out.width}x${out.height}\nInput: ${activeLabel}`);
+      if (nativeBridge && typeof nativeBridge.reportActiveCamera === "function") {
+        const settings = activeTrack && typeof activeTrack.getSettings === "function"
+          ? activeTrack.getSettings()
+          : {};
+        nativeBridge.reportActiveCamera(settings.deviceId || cameraSelectEl.value || "", activeLabel);
+      }
+    }
+
+    async function setSelectedCamera(deviceId) {
+      await refreshCameraList();
+      cameraSelectEl.value = deviceId || "";
+      if (running) {
+        await initCamera();
+      }
+    }
+
+    async function startPipeline() {
+      if (!session) {
+        await initSession();
+      }
+      await initCamera();
+      if (!running) {
+        running = true;
+        requestAnimationFrame(loop);
+      }
+      startBtn.disabled = true;
+    }
+
+    function initNativeBridge() {
+      if (!window.qt || !window.qt.webChannelTransport || typeof QWebChannel !== "function") {
+        return;
+      }
+
+      new QWebChannel(window.qt.webChannelTransport, (channel) => {
+        nativeBridge = channel.objects.nativeBridge || null;
+        if (!nativeBridge) return;
+
+        window.__modnetSetCamera = (deviceId) => {
+          setSelectedCamera(deviceId).catch((err) => {
+            console.error(err);
+            setStatus("Native camera switch error:\n" + (err && err.message ? err.message : String(err)));
+          });
+        };
+        window.__modnetRefreshCameras = () => {
+          refreshCameraList().catch((err) => {
+            console.error(err);
+          });
+        };
+        window.__modnetStart = () => {
+          startPipeline().catch((err) => {
+            console.error(err);
+            setStatus("Native start error:\n" + (err && err.message ? err.message : String(err)));
+          });
+        };
+
+        refreshCameraList().catch((err) => {
+          console.error(err);
+        });
+      });
+    }
+
+    function clamp01(x) {
+      return x < 0 ? 0 : x > 1 ? 1 : x;
+    }
+
+    function smoothAlpha(a, threshold, feather) {
+      const lo = threshold - feather;
+      const hi = threshold + feather;
+      if (a <= lo) return 0;
+      if (a >= hi) return 1;
+      return (a - lo) / Math.max(1e-6, hi - lo);
+    }
+
+    function makeInputTensor() {
+      workCtx.drawImage(video, 0, 0, MODEL_W, MODEL_H);
+      const img = workCtx.getImageData(0, 0, MODEL_W, MODEL_H);
+      const src = img.data;
+
+      const data = new Float32Array(3 * MODEL_H * MODEL_W);
+      const planeSize = MODEL_H * MODEL_W;
+
+      for (let y = 0; y < MODEL_H; y++) {
+        for (let x = 0; x < MODEL_W; x++) {
+          const i = y * MODEL_W + x;
+          const p = i * 4;
+          const r = src[p + 0];
+          const g = src[p + 1];
+          const b = src[p + 2];
+
+          data[i] = (b - 127.5) / 127.5;
+          data[planeSize + i] = (g - 127.5) / 127.5;
+          data[2 * planeSize + i] = (r - 127.5) / 127.5;
+        }
+      }
+
+      return new ort.Tensor("float32", data, [1, 3, MODEL_H, MODEL_W]);
+    }
+
+    async function inferMask() {
+      const t0 = performance.now();
+      const input = makeInputTensor();
+      const result = await session.run({ input });
+      const outputName = Object.keys(result)[0];
+      perfStats.inferMs += performance.now() - t0;
+      return result[outputName].data;
+    }
+
+    function drawComposite(maskData) {
+      const t0 = performance.now();
+      const w = out.width;
+      const h = out.height;
+
+      outCtx.save();
+      outCtx.clearRect(0, 0, w, h);
+
+      if (mirrorEl.checked) {
+        outCtx.translate(w, 0);
+        outCtx.scale(-1, 1);
+      }
+
+      if (showMaskEl.checked) {
+        const maskImage = outCtx.createImageData(w, h);
+        const dst = maskImage.data;
+        const threshold = Number(thresholdEl.value);
+        const feather = Number(featherEl.value);
+
+        for (let y = 0; y < h; y++) {
+          const sy = Math.min(MODEL_H - 1, Math.floor(y * MODEL_H / h));
+          for (let x = 0; x < w; x++) {
+            const sx = Math.min(MODEL_W - 1, Math.floor(x * MODEL_W / w));
+            const si = sy * MODEL_W + sx;
+            const alpha = smoothAlpha(maskData[si], threshold, feather);
+            const v = Math.round(clamp01(alpha) * 255);
+            const di = (y * w + x) * 4;
+            dst[di + 0] = v;
+            dst[di + 1] = v;
+            dst[di + 2] = v;
+            dst[di + 3] = 255;
+          }
+        }
+
+        outCtx.putImageData(maskImage, 0, 0);
+        outCtx.restore();
+        perfStats.drawMs += performance.now() - t0;
+        return;
+      }
+
+      outCtx.fillStyle = `rgb(${BG_GREEN[0]}, ${BG_GREEN[1]}, ${BG_GREEN[2]})`;
+      outCtx.fillRect(0, 0, w, h);
+      outCtx.drawImage(video, 0, 0, w, h);
+      const frame = outCtx.getImageData(0, 0, w, h);
+      const dst = frame.data;
+
+      const threshold = Number(thresholdEl.value);
+      const feather = Number(featherEl.value);
+
+      for (let y = 0; y < h; y++) {
+        const sy = Math.min(MODEL_H - 1, Math.floor(y * MODEL_H / h));
+        for (let x = 0; x < w; x++) {
+          const sx = Math.min(MODEL_W - 1, Math.floor(x * MODEL_W / w));
+          const si = sy * MODEL_W + sx;
+          const alpha = smoothAlpha(maskData[si], threshold, feather);
+          const di = (y * w + x) * 4;
+
+          dst[di + 0] = Math.round(dst[di + 0] * alpha + BG_GREEN[0] * (1 - alpha));
+          dst[di + 1] = Math.round(dst[di + 1] * alpha + BG_GREEN[1] * (1 - alpha));
+          dst[di + 2] = Math.round(dst[di + 2] * alpha + BG_GREEN[2] * (1 - alpha));
+          dst[di + 3] = 255;
+        }
+      }
+
+      outCtx.putImageData(frame, 0, 0);
+      outCtx.restore();
+      perfStats.drawMs += performance.now() - t0;
+    }
+
+    async function loop(ts) {
+      if (!running) return;
+      const loopStart = performance.now();
+
+      fpsCounter.frames++;
+      if (ts - fpsCounter.lastTs >= 1000) {
+        fpsCounter.fps = fpsCounter.frames;
+        fpsCounter.frames = 0;
+        fpsCounter.lastTs = ts;
+      }
+
+      try {
+        if (!lastMask || ts - lastInferTs >= 33) {
+          lastMask = await inferMask();
+          lastInferTs = ts;
+        }
+
+        drawComposite(lastMask);
+        perfStats.loopMs += performance.now() - loopStart;
+        perfStats.samples++;
+        if (performance.now() - perfStats.lastLogTs >= 2000 && perfStats.samples > 0) {
+          const avgInfer = perfStats.inferMs / perfStats.samples;
+          const avgDraw = perfStats.drawMs / perfStats.samples;
+          const avgLoop = perfStats.loopMs / perfStats.samples;
+          console.log(
+            `[perf] ep=${activeExecutionProvider} ` +
+            `infer=${avgInfer.toFixed(1)}ms ` +
+            `draw=${avgDraw.toFixed(1)}ms ` +
+            `loop=${avgLoop.toFixed(1)}ms`
+          );
+          reportPerf(
+            `[perf] ep=${activeExecutionProvider} ` +
+            `infer=${avgInfer.toFixed(1)}ms ` +
+            `draw=${avgDraw.toFixed(1)}ms ` +
+            `loop=${avgLoop.toFixed(1)}ms`
+          );
+          perfStats.inferMs = 0;
+          perfStats.drawMs = 0;
+          perfStats.loopMs = 0;
+          perfStats.samples = 0;
+          perfStats.lastLogTs = performance.now();
+        }
+        setStatus(
+          `Running.\n` +
+          `Canvas: ${out.width}x${out.height}\n` +
+          `Model input: ${MODEL_W}x${MODEL_H}\n` +
+          `Approx FPS: ${fpsCounter.fps}\n` +
+          `EP: ${activeExecutionProvider}\n` +
+          `Infer avg: ${perfStats.samples ? (perfStats.inferMs / perfStats.samples).toFixed(1) : "0.0"} ms\n` +
+          `Draw avg: ${perfStats.samples ? (perfStats.drawMs / perfStats.samples).toFixed(1) : "0.0"} ms`
+        );
+      } catch (err) {
+        console.error(err);
+        setStatus("Inference error:\n" + (err && err.message ? err.message : String(err)));
+        running = false;
+        return;
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    startBtn.addEventListener("click", async () => {
+      try {
+        await startPipeline();
+      } catch (err) {
+        console.error(err);
+        setStatus("Startup error:\n" + (err && err.message ? err.message : String(err)));
+        startBtn.disabled = false;
+      }
+    });
+
+    cameraSelectEl.addEventListener("change", async () => {
+      if (!running) return;
+      try {
+        setStatus("Switching camera...");
+        await initCamera();
+      } catch (err) {
+        console.error(err);
+        setStatus("Camera switch error:\n" + (err && err.message ? err.message : String(err)));
+      }
+    });
+
+    refreshCamerasBtn.addEventListener("click", async () => {
+      try {
+        await refreshCameraList();
+      } catch (err) {
+        console.error(err);
+        setStatus("Camera list error:\n" + (err && err.message ? err.message : String(err)));
+      }
+    });
+
+    window.addEventListener("resize", resizeOutput);
+
+    navigator.mediaDevices?.addEventListener?.("devicechange", () => {
+      refreshCameraList().catch((err) => {
+        console.error(err);
+      });
+    });
+
+    initNativeBridge();
+
+    if (!window.isSecureContext) {
+      setStatus(
+        "This page is not in a secure context.\n" +
+        "Use http://localhost or https://, not file://"
+      );
+    } else {
+      setStatus("Ready. Click Start camera.");
+      refreshCameraList().catch((err) => {
+        console.error(err);
+      });
+      if (config.autostart) {
+        queueMicrotask(() => startBtn.click());
+      }
+    }
+  </script>
+</body>
+</html>

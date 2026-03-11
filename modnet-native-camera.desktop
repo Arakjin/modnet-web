@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MODNet Chromium Camera
+Comment=Virtual camera with MODNet background matting in Chromium
+Exec=/home/panu/projects/modnet-web/run.sh
+Path=/home/panu/projects/modnet-web
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=camera;virtual camera;webcam;obs;modnet;
+StartupNotify=true
